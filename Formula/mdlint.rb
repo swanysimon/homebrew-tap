@@ -1,8 +1,8 @@
 class Mdlint < Formula
   desc "Fast, opinionated Markdown formatter and linter"
   homepage "https://github.com/swanysimon/mdlint"
-  url "https://github.com/swanysimon/mdlint/archive/refs/tags/v0.4.2.tar.gz"
-  sha256 "23ef8efd5bbefd68c4c5230c1119bda64e4c6d69ecca97377734121458af21d4"
+  url "https://github.com/swanysimon/mdlint/archive/refs/tags/v0.4.3.tar.gz"
+  sha256 "f56930c32c42d00d8ed78c3e9fd54e89f2cb002ae1ddb34627692651503ebe00"
   license "Unlicense"
 
   livecheck do
