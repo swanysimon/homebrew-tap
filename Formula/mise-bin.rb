@@ -1,8 +1,8 @@
 class MiseBin < Formula
   desc "Polyglot runtime manager (asdf rust clone), installed from upstream binaries"
   homepage "https://mise.jdx.dev/"
-  url "https://github.com/jdx/mise/releases/download/v2026.11.15/install.sh"
-  sha256 "7ee83581d8662e5aaf1645472a50cb34dec2f835c9b8a5ed071c255995d11277"
+  url "https://github.com/jdx/mise/releases/download/v2026.12.1/install.sh"
+  sha256 "9192294180b583c55ebcd8bb96e4f4404b6077a9686478f22b4ec2cd5e65476a"
   license "MIT"
 
   livecheck do
