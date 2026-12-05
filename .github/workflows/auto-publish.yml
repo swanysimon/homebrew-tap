@@ -56,3 +56,5 @@ jobs:
     with:
       pull_request: ${{ needs.resolve-pr.outputs.number }}
       head_sha: ${{ github.event.workflow_run.head_sha }}
+    secrets:
+      BREW_COMMIT_PRIVATE_KEY: ${{ secrets.BREW_COMMIT_PRIVATE_KEY }}
