@@ -11,6 +11,13 @@ class MiseBin < Formula
     strategy :github_latest
   end
 
+  bottle do
+    root_url "https://ghcr.io/v2/swanysimon/tap"
+    manifest_sha256 "20b626ad455f808e9cf61d16a628bdd33b08c022198565802313a798685eee49"
+    sha256 cellar: :any_skip_relocation, arm64_tahoe:  "6b3249329e451a95f1f96b61dae64a301bedaead6aa5d8b958f30bb3a9894adc"
+    sha256 cellar: :any_skip_relocation, x86_64_linux: "e96fa2083c9a114bc9caaa8cfa801ccd4897c4766a8c7882c7ca8efc1cdc8643"
+  end
+
   conflicts_with "mise", because: "both install the same `mise` binary"
 
   def install
