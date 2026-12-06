@@ -4,17 +4,11 @@ class MiseBin < Formula
   url "https://github.com/jdx/mise/releases/download/v2026.12.3/install.sh"
   sha256 "3a027e747fa1febff049b88fe28612cf058373deb1d7157a3ac9969e7baad36c"
   license "MIT"
+  revision 1
 
   livecheck do
     url "https://github.com/jdx/mise"
     strategy :github_latest
-  end
-
-  bottle do
-    root_url "https://ghcr.io/v2/swanysimon/tap"
-    manifest_sha256 "b9c62ee2aae3a883ea3e82e9f26170baf8e24650a2df096c46810734a8cd72f1"
-    sha256 cellar: :any_skip_relocation, arm64_tahoe:  "40d1578f91709778a3752955ce46beb5675ddaa5b5f2fb15ba8cffc01c4f88e1"
-    sha256 cellar: :any_skip_relocation, x86_64_linux: "8057728cc2ebe1e28cfbf672a1ac9ed1d60cdf2d0b53f97a9d0e437a1fa85b9b"
   end
 
   conflicts_with "mise", because: "both install the same `mise` binary"
