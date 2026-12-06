@@ -1,0 +1,283 @@
+# Every formula change, from brew bump or by hand, gets its bottles inside its pull
+# request. Nothing reaches main except by merging that pull request.
+#
+#   1. plan:    find the changed formulae, and whether the head commit is a bottle commit.
+#   2. build:   (not a bottle commit) brew test-bot builds and tests the changed
+#               formulae on each OS and keeps the bottles as artifacts.
+#   3. bottle:  uploads the bottles to GitHub Packages, commits the bottle block to the
+#               pull request branch as the GitHub App, and turns on auto-merge for
+#               bump-* pull requests. That push starts this workflow again.
+#   4. verify:  (bottle commit) installs each changed formula from its published bottle
+#               on each OS, fails if it was built from source, and runs its tests.
+#   5. ci-result: the one required check. Auto-merge squashes the pull request once it
+#               passes on the bottle commit.
+#
+# AIDEV: the bottle commit is pushed with the GitHub App token (BREW_COMMIT_CLIENT_ID
+# variable, BREW_COMMIT_PRIVATE_KEY secret) because a push made with GITHUB_TOKEN
+# doesn't start workflows, so step 4 would never run.
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions: {}
+
+# A new push waits for the previous run instead of cancelling it, so a bottle job
+# is never cut off between pushing its commit and turning on auto-merge.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash -xeuo pipefail {0}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      formulae: ${{ steps.plan.outputs.formulae }}
+    steps:
+      - name: Decide what to run
+        id: plan
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT: ${{ github.event_name }}
+          PULL_REQUEST: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [[ "$EVENT" != pull_request ]]
+          then
+            echo "mode=syntax" >> "$GITHUB_OUTPUT"
+            echo "formulae=[]" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          formulae=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PULL_REQUEST/files?per_page=100" --jq '
+            [.[] | select(.status != "removed") | .filename
+                 | select(test("^Formula/[^/]+\\.rb$")) | ltrimstr("Formula/") | rtrimstr(".rb")]' | jq -c .)
+          echo "formulae=$formulae" >> "$GITHUB_OUTPUT"
+
+          # brew bottle writes "<formula>: add|update <version> bottle."
+          subject=$(gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA" --jq '.commit.message | split("\n")[0]')
+          if [[ "$formulae" != "[]" && "$subject" =~ ^[^\ ]+:\ (add|update)\ .+\ bottle\.$ ]]
+          then
+            echo "mode=verify" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=build" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.mode != 'verify'
+    strategy:
+      matrix:
+        os: [ macos-26 ]
+        include:
+          - os: ubuntu-latest
+            container:
+              image: ghcr.io/homebrew/brew:main
+              options: --privileged
+    runs-on: ${{ matrix.os }}
+    container: ${{ fromJSON(toJSON(matrix.container)) }} # zizmor: ignore[unpinned-images]
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      packages: read
+      pull-requests: read
+    steps:
+      - name: Set up Homebrew
+        id: set-up-homebrew
+        uses: Homebrew/actions/setup-homebrew@61b401267256bb9c047d6d1481b176d5772a0ba7 # 2026.11.23.1
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Cache Homebrew Bundler RubyGems
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.set-up-homebrew.outputs.gems-path }}
+          key: ${{ matrix.os }}-rubygems-${{ steps.set-up-homebrew.outputs.gems-hash }}
+          restore-keys: ${{ matrix.os }}-rubygems-
+
+      - run: brew test-bot --only-cleanup-before
+
+      - run: brew test-bot --only-setup
+
+      - run: brew test-bot --only-tap-syntax
+
+      - name: Base64-encode GITHUB_TOKEN for HOMEBREW_DOCKER_REGISTRY_TOKEN
+        id: base64-encode
+        if: needs.plan.outputs.mode == 'build'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          base64_token=$(echo -n "${TOKEN}" | base64 | tr -d "\n")
+          echo "::add-mask::${base64_token}"
+          echo "token=${base64_token}" >> "${GITHUB_OUTPUT}"
+
+      - run: brew test-bot --only-formulae --root-url=https://ghcr.io/v2/swanysimon/tap
+        if: needs.plan.outputs.mode == 'build'
+        env:
+          HOMEBREW_DOCKER_REGISTRY_TOKEN: ${{ steps.base64-encode.outputs.token }}
+
+      - name: Upload bottles as artifact
+        if: always() && needs.plan.outputs.mode == 'build'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bottles_${{ matrix.os }}
+          path: '*.bottle.*'
+
+  bottle:
+    needs: [plan, build]
+    if: >-
+      needs.plan.outputs.mode == 'build'
+      && needs.plan.outputs.formulae != '[]'
+      && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      attestations: write
+      contents: read
+      id-token: write
+      packages: write
+    steps:
+      - name: Create GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.BREW_COMMIT_CLIENT_ID }}
+          private-key: ${{ secrets.BREW_COMMIT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Set up Homebrew
+        id: set-up-homebrew
+        uses: Homebrew/actions/setup-homebrew@61b401267256bb9c047d6d1481b176d5772a0ba7 # 2026.11.23.1
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Set up git
+        id: git_setup
+        uses: Homebrew/actions/git-user-config@61b401267256bb9c047d6d1481b176d5772a0ba7 # 2026.11.23.1
+
+      - name: Check out the pull request branch
+        id: branch
+        env:
+          TAP_PATH: ${{ steps.set-up-homebrew.outputs.repository-path }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git -C "$TAP_PATH" fetch origin "refs/heads/$HEAD_REF"
+          if [[ "$(git -C "$TAP_PATH" rev-parse FETCH_HEAD)" != "$HEAD_SHA" ]]
+          then
+            echo "::notice::$HEAD_REF has moved since this run started; the run for its new head adds the bottles."
+            echo "current=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git -C "$TAP_PATH" checkout -B "$HEAD_REF" FETCH_HEAD
+          echo "current=true" >> "$GITHUB_OUTPUT"
+
+      - name: Download bottles
+        if: steps.branch.outputs.current == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: bottles_*
+          merge-multiple: true
+          path: bottles
+
+      - name: Upload bottles and commit the bottle block
+        if: steps.branch.outputs.current == 'true'
+        working-directory: bottles
+        env:
+          HOMEBREW_GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HOMEBREW_GITHUB_PACKAGES_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HOMEBREW_GITHUB_PACKAGES_USER: ${{ github.repository_owner }}
+          HOMEBREW_GIT_COMMITTER_NAME: ${{ steps.git_setup.outputs.name }}
+          HOMEBREW_GIT_COMMITTER_EMAIL: ${{ steps.git_setup.outputs.email }}
+        run: brew pr-upload --debug
+
+      - name: Generate build provenance
+        if: steps.branch.outputs.current == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: bottles/*.tar.gz
+
+      - name: Push the bottle commit
+        if: steps.branch.outputs.current == 'true'
+        env:
+          TAP_PATH: ${{ steps.set-up-homebrew.outputs.repository-path }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: git -C "$TAP_PATH" push origin "HEAD:refs/heads/$HEAD_REF"
+
+      - name: Turn on auto-merge
+        if: steps.branch.outputs.current == 'true' && startsWith(github.event.pull_request.head.ref, 'bump-')
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PULL_REQUEST: ${{ github.event.pull_request.number }}
+        run: gh pr merge "$PULL_REQUEST" --repo "$GITHUB_REPOSITORY" --auto --squash
+
+  verify:
+    needs: plan
+    if: needs.plan.outputs.mode == 'verify'
+    strategy:
+      matrix:
+        os: [ macos-26, ubuntu-latest ]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Set up Homebrew
+        id: set-up-homebrew
+        uses: Homebrew/actions/setup-homebrew@61b401267256bb9c047d6d1481b176d5772a0ba7 # 2026.11.23.1
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install from bottles and test
+        env:
+          TAP_NAME: ${{ steps.set-up-homebrew.outputs.tap-name }}
+          FORMULAE: ${{ needs.plan.outputs.formulae }}
+        run: |
+          for formula in $(jq -r '.[]' <<<"$FORMULAE")
+          do
+            brew install --formula "$TAP_NAME/$formula"
+            poured=$(brew info --json=v2 "$TAP_NAME/$formula" | jq '.formulae[0].installed[0].poured_from_bottle')
+            if [[ "$poured" != true ]]
+            then
+              echo "::error::$formula was built from source instead of poured from its bottle."
+              exit 1
+            fi
+            brew test "$TAP_NAME/$formula"
+          done
+
+  ci-result:
+    needs: [plan, build, bottle, verify]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Check the results
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+          MODE: ${{ needs.plan.outputs.mode }}
+          FORMULAE: ${{ needs.plan.outputs.formulae }}
+          BOTTLE: ${{ needs.bottle.result }}
+        run: |
+          if grep -qE '"(failure|cancelled)"' <<<"$RESULTS"
+          then
+            echo "::error::A job failed or was cancelled."
+            exit 1
+          fi
+          if [[ "$MODE" == build && "$FORMULAE" != "[]" && "$BOTTLE" != success ]]
+          then
+            echo "::error::Formulae changed but no bottles were added; this pull request isn't from a branch in this repository."
+            exit 1
+          fi
