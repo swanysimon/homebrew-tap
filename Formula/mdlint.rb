@@ -11,6 +11,18 @@ class Mdlint < Formula
     strategy :github_latest
   end
 
+  bottle do
+    root_url "https://ghcr.io/v2/swanysimon/tap"
+    manifest_sha256 "da16e0836d417ac705fc8eb8f95e990185c90f07ef392f9d7fa2c66eac608006"
+    sha256 cellar: :any_skip_relocation, arm64_golden_gate: "7b3e132d2bbf2cd5b5ab317b56e7a73f38d5c36e72b67d774269ae28e30783d3"
+    sha256 cellar: :any_skip_relocation, arm64_tahoe:       "fdee2cd7f92d44e3d9dd20ab33a83de68468e0cb3819f58c72c03dbe1cdb92b4"
+    sha256 cellar: :any_skip_relocation, arm64_sequoia:     "6fadc1a33ff4c52fb413481524c69660acbf679d25bd21be519d7b38502e0b26"
+    sha256 cellar: :any_skip_relocation, tahoe:             "eb8c8c1bde4aad7647d311a268242dbf2321dbc5cfd719c4bc341badd61f0ecd"
+    sha256 cellar: :any_skip_relocation, sequoia:           "746f8c336f9002bf471a4edd6624ea9a8599b15eeeafe238fa5826f173e15f0f"
+    sha256 cellar: :any,                 arm64_linux:       "f7ea05f17b2297038536ae06f94c4b4b45e58e3a5997762852f59f93ae080a8f"
+    sha256 cellar: :any,                 x86_64_linux:      "8a985c6952430131a2bbb7f4facc1b8c09176af231f91e1a2441f135dfe88e0d"
+  end
+
   on_macos do
     on_arm do
       depends_on "rust" => :build
