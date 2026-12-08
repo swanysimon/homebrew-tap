@@ -49,10 +49,132 @@ jobs:
         id: git_setup
         uses: Homebrew/actions/git-user-config@b5774e604ae5b43db5b6eb59a831cb604f1ce660 # 2026.12.07.1
 
+      # brew bump only rewrites a formula's single stable url, so a formula with a url per platform
+      # fails it and is bumped by its own job instead
+      - name: List the formulae brew bump can update
+        id: formulae
+        working-directory: ${{ steps.set-up-homebrew.outputs.repository-path }}/Formula
+        env:
+          OWN_JOB: mise-with-intel
+          TAP_NAME: ${{ steps.set-up-homebrew.outputs.tap-name }}
+        run: |
+          formulae=()
+          for file in *.rb; do
+            [[ "${file%.rb}" == "$OWN_JOB" ]] || formulae+=("$TAP_NAME/${file%.rb}")
+          done
+          echo "formulae=${formulae[*]}" | tee -a "$GITHUB_OUTPUT"
+
+      # brew bump without formulae checks every formula in homebrew-core
       - name: Bump formulae
+        if: steps.formulae.outputs.formulae != ''
         env:
           HOMEBREW_GITHUB_API_TOKEN: ${{ steps.app-token.outputs.token }}
           HOMEBREW_GIT_COMMITTER_NAME: ${{ steps.git_setup.outputs.name }}
           HOMEBREW_GIT_COMMITTER_EMAIL: ${{ steps.git_setup.outputs.email }}
-          TAP_NAME: ${{ steps.set-up-homebrew.outputs.tap-name }}
-        run: brew bump --no-fork --open-pr --formulae --bump-synced --tap="$TAP_NAME"
+          FORMULAE: ${{ steps.formulae.outputs.formulae }}
+        run: |
+          read -ra formulae <<<"$FORMULAE"
+          brew bump --no-fork --open-pr --formulae --bump-synced "${formulae[@]}"
+
+  # mise-with-intel installs upstream's prebuilt tarball for each platform. This does what brew bump
+  # would: find the latest release, point every url and sha256 at it, and open a bump-* pull request.
+  mise-with-intel:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      FORMULA: mise-with-intel
+      FORMULA_PATH: Formula/mise-with-intel.rb
+    steps:
+      - name: Create GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.BREW_COMMIT_CLIENT_ID }}
+          private-key: ${{ secrets.BREW_COMMIT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Check out the tap
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read the current version
+        id: current
+        run: |
+          # every url names the same release, e.g. .../download/v2026.12.4/mise-v2026.12.4-macos-x64.tar.gz
+          mapfile -t versions < <(sed -nE 's|^ *url "https://github.com/jdx/mise/releases/download/v([^/]+)/.*|\1|p' "$FORMULA_PATH" | sort -u)
+          if (( ${#versions[@]} != 1 )); then
+            echo "::error file=$FORMULA_PATH::Expected every url to name one release, found: ${versions[*]}"
+            exit 1
+          fi
+          echo "version=${versions[0]}" | tee -a "$GITHUB_OUTPUT"
+
+      # the release's asset digests stand in for downloading each tarball to hash it
+      - name: Find the latest release
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          release="$(gh release view --repo jdx/mise --json tagName,assets)"
+          echo "version=$(jq -r '.tagName | ltrimstr("v")' <<<"$release")" | tee -a "$GITHUB_OUTPUT"
+          checksums="$(
+            jq -c '
+              [ .assets[]
+                | (.name | capture("^mise-v[^-]+-(?<platform>.+)\\.tar\\.gz$")) as $asset
+                | {key: $asset.platform, value: (.digest | ltrimstr("sha256:"))}
+              ] | from_entries
+            ' <<<"$release"
+          )"
+          echo "checksums=$checksums" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Check for an open bump
+        id: open
+        if: steps.latest.outputs.version != steps.current.outputs.version
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          BRANCH: bump-${{ env.FORMULA }}-${{ steps.latest.outputs.version }}
+        run: |
+          echo "branch=$BRANCH" | tee -a "$GITHUB_OUTPUT"
+          if gh api "repos/$GITHUB_REPOSITORY/branches/$BRANCH" --silent; then
+            echo "::notice::$BRANCH already exists."
+            echo "exists=true" | tee -a "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" | tee -a "$GITHUB_OUTPUT"
+          fi
+
+      - name: Point the formula at the latest release
+        if: steps.open.outputs.exists == 'false'
+        env:
+          CURRENT: ${{ steps.current.outputs.version }}
+          LATEST: ${{ steps.latest.outputs.version }}
+          CHECKSUMS: ${{ steps.latest.outputs.checksums }}
+        run: |
+          sed -i "s|/v$CURRENT/mise-v$CURRENT-|/v$LATEST/mise-v$LATEST-|" "$FORMULA_PATH"
+          # each sha256 is on the line after the url it checks
+          platforms="$(sed -nE "s|^ *url \".*/mise-v$LATEST-(.+)\.tar\.gz\"|\1|p" "$FORMULA_PATH")"
+          for platform in $platforms; do
+            checksum="$(jq -er --arg platform "$platform" '.[$platform]' <<<"$CHECKSUMS")"
+            sed -i "\|/mise-v$LATEST-$platform\.tar\.gz\"|{n;s|sha256 \"[0-9a-f]*\"|sha256 \"$checksum\"|;}" "$FORMULA_PATH"
+            grep -qF "sha256 \"$checksum\"" "$FORMULA_PATH"
+          done
+          git diff
+
+      - name: Set up git
+        if: steps.open.outputs.exists == 'false'
+        uses: Homebrew/actions/git-user-config@b5774e604ae5b43db5b6eb59a831cb604f1ce660 # 2026.12.07.1
+
+      # pushed with the GitHub App token so the push starts CI, as brew bump's does
+      - name: Open the bump pull request
+        if: steps.open.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          BRANCH: ${{ steps.open.outputs.branch }}
+          TITLE: ${{ env.FORMULA }} ${{ steps.latest.outputs.version }}
+        run: |
+          gh auth setup-git
+          git switch --create "$BRANCH"
+          git commit --all --message "$TITLE"
+          git push origin "$BRANCH"
+          gh pr create --head "$BRANCH" --title "$TITLE" --body "Created by the \`$GITHUB_WORKFLOW\` workflow."
