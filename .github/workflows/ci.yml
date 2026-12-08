@@ -4,10 +4,12 @@
 #   0. syntax:  brew test-bot --only-tap-syntax, alongside plan. Every later job needs it.
 #   1. plan:    sorts the changed formulae: a formula unchanged since its last bottle commit
 #               in this pull request is verified, any other is built. Fails early if a
-#               formula to build would get a bottle tag that is already published.
+#               formula to build would get a bottle tag that is already published and
+#               referenced by any commit; a tag no commit references is left for bottle
+#               to delete.
 #   2. build:   brew test-bot builds and tests the formulae to build on each OS and keeps
 #               the bottles as artifacts.
-#   3. bottle:  uploads the bottles to GitHub Packages, commits the bottle block to the
+#   3. bottle:  deletes the orphaned tags plan found, uploads the bottles to GitHub Packages, commits the bottle block to the
 #               pull request branch as the GitHub App, and turns on auto-merge for
 #               bump-* pull requests. That push starts this workflow again.
 #   4. verify:  installs each formula to verify from its published bottle on each OS,
@@ -67,6 +69,7 @@ jobs:
       added: ${{ steps.plan.outputs.added }}
       deleted: ${{ steps.plan.outputs.deleted }}
       verify: ${{ steps.plan.outputs.verify }}
+      orphans: ${{ steps.published.outputs.orphans }}
     steps:
       # checks out the tap with full history at GITHUB_SHA: for a pull request, the merge commit
       # whose first parent is the base branch and second parent is the pull request head
@@ -117,10 +120,16 @@ jobs:
           } | tee -a "$GITHUB_OUTPUT"
 
       # brew bottle numbers the rebuild from main's bottle block, so a formula changed after its
-      # bottle commit gets the same tag again, which GitHub Packages won't overwrite. Fail here
-      # instead of after every build.
+      # bottle commit gets the same tag again, which GitHub Packages won't overwrite. A tag whose
+      # image or bottles any commit on any branch has pinned may be installed, so fail here instead
+      # of after every build. A tag no commit pins (an upload whose commit never landed) can't be
+      # installed, so bottle deletes it.
+      # AIDEV: an orphan younger than an hour may belong to a bottle job between upload and push,
+      # so it fails instead; raise the window if bottle jobs ever take longer
       - name: Check the bottles to build aren't already published
+        id: published
         if: steps.plan.outputs.build != '[]'
+        working-directory: ${{ steps.homebrew.outputs.repository-path }}
         env:
           BUILD: ${{ steps.plan.outputs.build }}
           TAP_NAME: ${{ steps.homebrew.outputs.tap-name }}
@@ -141,26 +150,42 @@ jobs:
             ' "${formulae[@]/#/$TAP_NAME/}"
           )"
           published=0
+          orphans=()
+          index="$(mktemp)"
           while IFS=$'\t' read -r formula image tag; do
             # "QQ==" is the anonymous token Homebrew itself uses to read public packages
             status="$(
-              curl -sS -o /dev/null -w '%{http_code}' \
+              curl -sS -o "$index" -w '%{http_code}' \
                 -H 'Authorization: Bearer QQ==' \
                 -H 'Accept: application/vnd.oci.image.index.v1+json' \
                 "$ROOT_URL/$image/manifests/$tag"
             )"
             case "$status" in
-              404) ;;
-              200)
-                echo "::error file=Formula/$formula.rb::$formula $tag bottles are already published and can't be replaced. Bump the formula's revision to build new ones."
-                published=1
-                ;;
+              404) continue ;;
+              200) ;;
               *)
                 echo "::error::Checking $ROOT_URL/$image/manifests/$tag returned HTTP $status."
                 exit 1
                 ;;
             esac
+            # a bottle block pins the image by manifest_sha256, and each bottle by its sha256
+            digest="$(sha256sum "$index" | cut -d ' ' -f 1)"
+            pins="$(jq -r --arg digest "$digest" '[$digest, (.manifests[].annotations["sh.brew.bottle.digest"] // empty)] | join("|")' "$index")"
+            pinned_by="$(git log --all --format=%h -n 1 -G "$pins" -- Formula/)"
+            created="$(jq -er '.annotations["org.opencontainers.image.created"]' "$index")"
+            age="$(( $(date +%s) - $(date -d "$created" +%s) ))"
+            if [[ -n "$pinned_by" ]]; then
+              echo "::error file=Formula/$formula.rb::$formula $tag bottles are already published and pinned by $pinned_by, so they can't be replaced. Bump the formula's revision to build new ones."
+              published=1
+            elif (( age < 3600 )); then
+              echo "::error file=Formula/$formula.rb::$formula $tag bottles were published $((age / 60)) minutes ago and no commit pins them yet. Rerun after $created plus an hour to replace them."
+              published=1
+            else
+              echo "::notice file=Formula/$formula.rb::$formula $tag bottles are published but no commit pins them; bottle deletes them before uploading."
+              orphans+=("$(jq -cn --arg image "$image" --arg digest "$digest" '{$image, $digest}')")
+            fi
           done <<<"$images"
+          echo "orphans=$(jq -cs . <<<"${orphans[*]}")" | tee -a "$GITHUB_OUTPUT"
           exit "$published"
 
   build:
@@ -306,6 +331,25 @@ jobs:
           pattern: bottles_*
           merge-multiple: true
           path: bottles
+
+      # GITHUB_TOKEN may delete a package version because this repository's workflows published it,
+      # which gives the repository the admin role on the package
+      - name: Delete orphaned bottles
+        if: steps.branch.outputs.current == 'true' && needs.plan.outputs.orphans != '[]'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ORPHANS: ${{ needs.plan.outputs.orphans }}
+        run: |
+          jq -c '.[]' <<<"$ORPHANS" | while read -r orphan; do
+            image="$(jq -r .image <<<"$orphan")"
+            digest="$(jq -r .digest <<<"$orphan")"
+            versions="users/$GITHUB_REPOSITORY_OWNER/packages/container/$(jq -rn --arg name "${ROOT_URL##*/}/$image" '$name | @uri')/versions"
+            ids="$(gh api --paginate "$versions" --jq ".[] | select(.name == \"sha256:$digest\") | .id")"
+            # a rerun finds it already deleted
+            for id in $ids; do
+              gh api --method DELETE "$versions/$id"
+            done
+          done
 
       - name: Upload bottles and commit the bottle block
         if: steps.branch.outputs.current == 'true'
