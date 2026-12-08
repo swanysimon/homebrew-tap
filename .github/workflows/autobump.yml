@@ -49,10 +49,132 @@ jobs:
         id: git_setup
         uses: Homebrew/actions/git-user-config@b5774e604ae5b43db5b6eb59a831cb604f1ce660 # 2026.12.07.1
 
+      # brew bump only rewrites a formula's single stable url, so a formula with a url per platform
+      # fails it and is bumped by its own job instead
+      - name: List the formulae brew bump can update
+        id: formulae
+        working-directory: ${{ steps.set-up-homebrew.outputs.repository-path }}/Formula
+        env:
+          OWN_JOBS: rust-toolchain
+          TAP_NAME: ${{ steps.set-up-homebrew.outputs.tap-name }}
+        run: |
+          read -ra own_jobs <<<"$OWN_JOBS"
+          formulae=()
+          for file in *.rb; do
+            [[ " ${own_jobs[*]} " == *" ${file%.rb} "* ]] || formulae+=("$TAP_NAME/${file%.rb}")
+          done
+          echo "formulae=${formulae[*]}" | tee -a "$GITHUB_OUTPUT"
+
+      # brew bump without formulae checks every formula in homebrew-core
       - name: Bump formulae
+        if: steps.formulae.outputs.formulae != ''
         env:
           HOMEBREW_GITHUB_API_TOKEN: ${{ steps.app-token.outputs.token }}
           HOMEBREW_GIT_COMMITTER_NAME: ${{ steps.git_setup.outputs.name }}
           HOMEBREW_GIT_COMMITTER_EMAIL: ${{ steps.git_setup.outputs.email }}
-          TAP_NAME: ${{ steps.set-up-homebrew.outputs.tap-name }}
-        run: brew bump --no-fork --open-pr --formulae --bump-synced --tap="$TAP_NAME"
+          FORMULAE: ${{ steps.formulae.outputs.formulae }}
+        run: |
+          read -ra formulae <<<"$FORMULAE"
+          brew bump --no-fork --open-pr --formulae --bump-synced "${formulae[@]}"
+
+  # rust-toolchain installs upstream's prebuilt tarball for each platform. This does what brew bump
+  # would: read the latest stable release from Rust's channel manifest, point the version and every
+  # url and sha256 at it, and open a bump-* pull request.
+  rust-toolchain:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      FORMULA: rust-toolchain
+      FORMULA_PATH: Formula/rust-toolchain.rb
+    steps:
+      - name: Create GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.BREW_COMMIT_CLIENT_ID }}
+          private-key: ${{ secrets.BREW_COMMIT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Check out the tap
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read the current version
+        id: current
+        run: |
+          version="$(sed -nE 's|^  version "([^"]+)"$|\1|p' "$FORMULA_PATH")"
+          # every url names the same release, e.g. .../dist/rust-1.100.1-x86_64-apple-darwin.tar.xz
+          mapfile -t versions < <(sed -nE 's|^ *url "https://static.rust-lang.org/dist/rust-([0-9.]+)-.*|\1|p' "$FORMULA_PATH" | sort -u)
+          if [[ -z "$version" ]] || (( ${#versions[@]} != 1 )) || [[ "${versions[0]}" != "$version" ]]; then
+            echo "::error file=$FORMULA_PATH::Expected the version and every url to name one release, found: $version, ${versions[*]}"
+            exit 1
+          fi
+          echo "version=$version" | tee -a "$GITHUB_OUTPUT"
+
+      # the manifest's digests stand in for downloading each tarball to hash it
+      - name: Find the latest stable release
+        id: latest
+        run: |
+          curl -fsSL --retry 3 -o channel.toml https://static.rust-lang.org/dist/channel-rust-stable.toml
+          python3 - channel.toml <<'PYTHON' | tee -a "$GITHUB_OUTPUT"
+          import json, sys, tomllib
+          with open(sys.argv[1], "rb") as file:
+              rust = tomllib.load(file)["pkg"]["rust"]
+          names = [f"{arch}-{os}" for arch in ("aarch64", "x86_64") for os in ("apple-darwin", "unknown-linux-gnu")]
+          targets = {name: rust["target"][name]["xz_hash"] for name in names if rust["target"][name]["available"]}
+          print("version=" + rust["version"].split()[0])
+          print("checksums=" + json.dumps(targets, separators=(",", ":")))
+          PYTHON
+
+      - name: Check for an open bump
+        id: open
+        if: steps.latest.outputs.version != steps.current.outputs.version
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          BRANCH: bump-${{ env.FORMULA }}-${{ steps.latest.outputs.version }}
+        run: |
+          echo "branch=$BRANCH" | tee -a "$GITHUB_OUTPUT"
+          if gh api "repos/$GITHUB_REPOSITORY/branches/$BRANCH" --silent; then
+            echo "::notice::$BRANCH already exists."
+            echo "exists=true" | tee -a "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" | tee -a "$GITHUB_OUTPUT"
+          fi
+
+      - name: Point the formula at the latest release
+        if: steps.open.outputs.exists == 'false'
+        env:
+          CURRENT: ${{ steps.current.outputs.version }}
+          LATEST: ${{ steps.latest.outputs.version }}
+          CHECKSUMS: ${{ steps.latest.outputs.checksums }}
+        run: |
+          sed -i -e "s|^  version \"$CURRENT\"$|  version \"$LATEST\"|" -e "s|/dist/rust-$CURRENT-|/dist/rust-$LATEST-|" "$FORMULA_PATH"
+          # each sha256 is on the line after the url it checks
+          targets="$(sed -nE "s|^ *url \"https://static.rust-lang.org/dist/rust-$LATEST-(.+)\.tar\.xz\"|\1|p" "$FORMULA_PATH")"
+          for target in $targets; do
+            checksum="$(jq -er --arg target "$target" '.[$target]' <<<"$CHECKSUMS")"
+            sed -i "\|/dist/rust-$LATEST-$target\.tar\.xz\"|{n;s|sha256 \"[0-9a-f]*\"|sha256 \"$checksum\"|;}" "$FORMULA_PATH"
+            grep -qF "sha256 \"$checksum\"" "$FORMULA_PATH"
+          done
+          git diff
+
+      - name: Set up git
+        if: steps.open.outputs.exists == 'false'
+        uses: Homebrew/actions/git-user-config@b5774e604ae5b43db5b6eb59a831cb604f1ce660 # 2026.12.07.1
+
+      # pushed with the GitHub App token so the push starts CI, as brew bump's does
+      - name: Open the bump pull request
+        if: steps.open.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          BRANCH: ${{ steps.open.outputs.branch }}
+          TITLE: ${{ env.FORMULA }} ${{ steps.latest.outputs.version }}
+        run: |
+          gh auth setup-git
+          git switch --create "$BRANCH"
+          git commit --all --message "$TITLE"
+          git push origin "$BRANCH"
+          gh pr create --head "$BRANCH" --title "$TITLE" --body "Created by the \`$GITHUB_WORKFLOW\` workflow."
