@@ -12,9 +12,14 @@ class MiseBin < Formula
 
   bottle do
     root_url "https://ghcr.io/v2/swanysimon/tap"
-    manifest_sha256 "b9c62ee2aae3a883ea3e82e9f26170baf8e24650a2df096c46810734a8cd72f1"
-    sha256 cellar: :any_skip_relocation, arm64_tahoe:  "40d1578f91709778a3752955ce46beb5675ddaa5b5f2fb15ba8cffc01c4f88e1"
-    sha256 cellar: :any_skip_relocation, x86_64_linux: "8057728cc2ebe1e28cfbf672a1ac9ed1d60cdf2d0b53f97a9d0e437a1fa85b9b"
+    manifest_sha256 "4dde2ff3ecfd4287eba636e3178892663ce76c5e26d6fd4fc296af37652a1379"
+    sha256                               arm64_golden_gate: "1b878756bdf5ad7a7c5fde1898e96f964b58f9603611374f47e663b83b260633"
+    sha256                               arm64_tahoe:       "f352187d3ba34e325ef1ede54597e0020bdf49ea933937be50057338e90116fe"
+    sha256                               arm64_sequoia:     "149a7c3bab99b16f7c7410155e03b564e272117153e9580e79fee9442d972034"
+    sha256 cellar: :any_skip_relocation, tahoe:             "d1a8e11d8aae5c79843b1752244c24c2438199a432928b388fa9e6ee05103043"
+    sha256 cellar: :any_skip_relocation, sequoia:           "ff56c8c9fb32f1c40879b06129e20cce7ff8087666584e29c7fa7677c7ba1e55"
+    sha256 cellar: :any_skip_relocation, arm64_linux:       "644749f79ae4881913fab50cbe388a49937a9cf0681fb9e2984cc39cf1da9df4"
+    sha256 cellar: :any_skip_relocation, x86_64_linux:      "5dcd115214a669ec77e89453652f58269d0b5fa39549e1c32fed225a2d9ca941"
   end
 
   conflicts_with "mise", because: "both install the same `mise` binary"
