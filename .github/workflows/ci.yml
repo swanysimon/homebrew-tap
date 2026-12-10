@@ -214,12 +214,10 @@ jobs:
     if: needs.plan.outputs.build != '[]' || needs.plan.outputs.deleted != '[]'
     strategy:
       matrix:
-        # Sequoia and Tahoe on both architectures; Golden Gate is Apple Silicon only
+        # macOS on Apple Silicon only: homebrew-core no longer bottles for Intel macOS
         os:
           - macos-15
-          - macos-15-intel
           - macos-26
-          - macos-26-intel
           - xcode-27
         include:
           - os: ubuntu-latest
@@ -452,9 +450,7 @@ jobs:
         formula: ${{ fromJSON(needs.plan.outputs.verify) }}
         os:
           - macos-15
-          - macos-15-intel
           - macos-26
-          - macos-26-intel
           - xcode-27
           - ubuntu-latest
           - ubuntu-24.04-arm
