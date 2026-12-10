@@ -9,19 +9,38 @@
 #               to delete.
 #   2. build:   brew test-bot builds and tests the formulae to build on each OS and keeps
 #               the bottles as artifacts.
-#   3. bottle:  deletes the orphaned tags plan found, uploads the bottles to GitHub Packages, commits the bottle block to the
-#               pull request branch as the GitHub App, and turns on auto-merge for
-#               bump-* pull requests. That push starts this workflow again.
+#   3. bottle:  deletes the orphaned tags plan found, uploads the bottles to GitHub
+#               Packages, and commits the bottle block to the pull request branch as the
+#               GitHub App. Turns on auto-merge when tap-homie opened the pull request
+#               and pushed the commit it bottled. That push starts this workflow again.
 #   4. verify:  installs each formula to verify from its published bottle on each OS,
 #               fails if it was built from source, and runs its tests.
 #   5. ci-result: the one required check. Auto-merge squashes the pull request once it
 #               passes on the bottle commit.
+#   disable-auto-merge: turns auto-merge off when anyone but tap-homie pushes.
+#
+# Which jobs run, by change:
+#   push to main, or a pull request that changes no formulae:
+#       syntax, plan, ci-result.
+#   a pull request that adds or changes formulae takes two runs:
+#       1st, on the pushed commit:  syntax, plan, build, bottle, ci-result.
+#                                   bottle pushes the bottle commit, starting the 2nd run.
+#       2nd, on the bottle commit:  syntax, plan, verify, ci-result.
+#                                   only this run's ci-result decides merging, since its
+#                                   commit is the pull request's head.
+#       A later push that changes a bottled formula starts again at the 1st run; any other
+#       push, or a rerun, gets the 2nd.
+#   a pull request that only deletes formulae:
+#       syntax, plan, build (test-bot checks nothing still depends on them), ci-result.
+#   a fork pull request that adds or changes formulae:
+#       the 1st run without bottle, which can't commit to a fork; ci-result passes, so
+#       review it by hand.
 #
 # Rerunning any run is safe: published bottles are only ever verified, never rebuilt.
 #
 # The bottle commit is pushed with the GitHub App token (BREW_COMMIT_CLIENT_ID variable,
 # BREW_COMMIT_PRIVATE_KEY secret) because a push made with GITHUB_TOKEN doesn't start
-# workflows, so step 4 would never run.
+# workflows, so the 2nd run would never happen.
 name: CI
 
 on:
@@ -392,12 +411,36 @@ jobs:
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
         run: git -C "$TAP_PATH" push origin "HEAD:refs/heads/$HEAD_REF"
 
+      # tap-homie only pushes the opening commit of a bump; a human push since then is the actor
+      # of this run instead, so a pull request a human touched still needs merging by hand.
+      # zizmor bot-conditions: only the App key can act as the bot, and a spoofed match only turns
+      # on auto-merge, which still waits for ci-result
       - name: Turn on auto-merge
-        if: steps.branch.outputs.current == 'true' && startsWith(github.event.pull_request.head.ref, 'bump-')
+        if: >- # zizmor: ignore[bot-conditions]
+          steps.branch.outputs.current == 'true'
+          && github.event.pull_request.user.login == 'swanysimon-tap-homie[bot]'
+          && github.actor == 'swanysimon-tap-homie[bot]'
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
           PULL_REQUEST: ${{ github.event.pull_request.number }}
         run: gh pr merge "$PULL_REQUEST" --repo "$GITHUB_REPOSITORY" --auto --squash
+
+  # GitHub keeps auto-merge on through pushes by anyone with write access, so a push by anyone but
+  # tap-homie turns it off here, whether or not that push changed formulae
+  disable-auto-merge:
+    if: >- # zizmor: ignore[bot-conditions]
+      github.event_name == 'pull_request'
+      && github.event.pull_request.auto_merge != null
+      && github.actor != 'swanysimon-tap-homie[bot]'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Turn off auto-merge
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PULL_REQUEST: ${{ github.event.pull_request.number }}
+        run: gh pr merge "$PULL_REQUEST" --repo "$GITHUB_REPOSITORY" --disable-auto
 
   verify:
     needs:
@@ -454,22 +497,13 @@ jobs:
       - plan
       - syntax
       - verify
-    # pushing the bottle commit starts a new run that verifies every changed formula, which is what
-    # merging needs, so there is nothing to report for this commit. A skipped required check still counts as passing,
-    # which is only safe because this commit is no longer the head of the pull request
-    if: always() && needs.bottle.result != 'success'
+    # a skipped required check counts as passing, even when skipped because a job it needs failed,
+    # so this always runs and turns any failure into its own
+    if: always()
     runs-on: ubuntu-latest
     permissions: {}
     steps:
+      # AIDEV: a fork pull request skips bottle and passes without bottles; review forks by hand
       - name: Fail when a job failed or was cancelled
         if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
-        run: |
-          echo "::error::A job failed or was cancelled."
-          exit 1
-
-      # bottles are only committed for branches in this repository, never forks
-      - name: Fail when formulae changed but no bottles were added
-        if: needs.plan.outputs.build != '[]'
-        run: |
-          echo "::error::Formulae changed but no bottles were added; this pull request isn't from a branch in this repository."
-          exit 1
+        run: exit 1
